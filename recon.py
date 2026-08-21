@@ -17,7 +17,7 @@ import re
 
 import pandas as pd
 
-TOLERANCE = 0.05  # rupees; anything under this is rounding noise
+TOLERANCE = 0.005  # rupees; anything under this is rounding noise
 DATA = "data"
 
 
