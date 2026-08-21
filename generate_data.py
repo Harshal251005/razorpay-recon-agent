@@ -38,18 +38,21 @@ MDR = 0.02
 GST_ON_FEE = 0.18
 TDS_RATE = 0.001
 
-# How many of each break type to inject.
+# Record-level breaks (ledger vs settlement). Bank-layer breaks are injected
+# separately below, because they affect a whole settlement batch, not one row.
 BREAK_PLAN = {
     "TIMING_GAP": 60,          # captured in period, settles after period end
     "REFUND_NOT_SETTLED": 40,  # refunded, deduction lands in a later batch
     "PARTIAL_REFUND": 35,      # amounts legitimately differ
     "CHARGEBACK_DEDUCTION": 20,# dispute pulled out of the settlement
-    "MISSING_IN_BANK": 15,     # settled by Razorpay, no bank credit found
     "UNRECORDED_PAYMENT": 25,  # in settlement, absent from merchant ledger
     "DUPLICATE_LEDGER_ENTRY": 20,  # merchant booked the same order twice
-    "UTR_FORMAT_MISMATCH": 30, # bank mangled the UTR string
     "ROUNDING_DIFF": 25,       # sub-rupee drift
 }
+
+# Batch-level breaks (settlement vs bank), counted in batches, not records.
+N_BATCHES_MISSING_IN_BANK = 3   # credit never arrived
+N_BATCHES_UTR_MANGLED = 5       # bank wrote the UTR in a different format
 
 random.seed(SEED)
 np.random.seed(SEED)
@@ -191,21 +194,31 @@ def build():
     sdf["utr"] = sdf["settle_date"].map(utrs)
 
     # --- bank statement: one credit line per settlement batch ------------
+    # Bank-layer breaks are chosen per BATCH, because that is how they occur in
+    # reality: a credit either lands or it doesn't, for the whole batch.
+    all_batches = sorted(sdf["settlement_id"].unique())
+    missing_batches = set(random.sample(all_batches, N_BATCHES_MISSING_IN_BANK))
+    remaining = [b for b in all_batches if b not in missing_batches]
+    mangled_batches = set(random.sample(remaining, N_BATCHES_UTR_MANGLED))
+
+    bank_status = {}
+    for sid in all_batches:
+        if sid in missing_batches:
+            bank_status[sid] = "MISSING_IN_BANK"
+        elif sid in mangled_batches:
+            bank_status[sid] = "UTR_FORMAT_MISMATCH"
+        else:
+            bank_status[sid] = "BANK_OK"
+
     bank_rows = []
-    missing_labels = set(
-        sdf.loc[sdf["_label"] == "MISSING_IN_BANK", "settlement_id"]
-    )
-    mangled = set(
-        sdf.loc[sdf["_label"] == "UTR_FORMAT_MISMATCH", "settlement_id"]
-    )
     balance = 500000.0
     for day in sorted(sdf["settle_date"].unique()):
         batch = sdf[sdf["settle_date"] == day]
         sid, utr = batch_ids[day], utrs[day]
         credit = money(batch["net_amount"].sum())
-        if sid in missing_labels and np.random.rand() < 0.5:
+        if sid in missing_batches:
             continue  # bank credit never arrived
-        shown_utr = f" {utr.lower()}-CR " if sid in mangled else utr
+        shown_utr = f" {utr.lower()}-cr " if sid in mangled_batches else utr
         balance = money(balance + credit)
         bank_rows.append({
             "txn_date": str(day),
@@ -217,8 +230,14 @@ def build():
             "ref_no": f"REF{random.randint(10**9, 10**10 - 1)}",
         })
 
+    # --- second ground-truth layer: bank status per record ----------------
+    pay_to_batch = dict(zip(sdf["payment_id"], sdf["settlement_id"]))
+    gt = pd.DataFrame(ground_truth)
+    gt["settlement_id"] = gt["payment_id"].map(pay_to_batch)
+    gt["bank_break_type"] = gt["settlement_id"].map(bank_status).fillna("NOT_SETTLED")
+
     sdf = sdf.drop(columns=["_label", "settle_date"])
-    return pd.DataFrame(orders), sdf, pd.DataFrame(bank_rows), pd.DataFrame(ground_truth)
+    return pd.DataFrame(orders), sdf, pd.DataFrame(bank_rows), gt
 
 
 if __name__ == "__main__":
@@ -233,8 +252,11 @@ if __name__ == "__main__":
     print(f"settlement.csv     {len(settlement):>6} rows")
     print(f"bank_statement.csv {len(bank):>6} rows")
     print(f"ground_truth.csv   {len(truth):>6} rows\n")
-    print("Injected breaks:")
+    print("Ledger-layer breaks (per record):")
     counts = truth[truth.break_type != "CLEAN"].break_type.value_counts()
     for k, v in counts.items():
         print(f"  {k:<24} {v}")
     print(f"  {'CLEAN':<24} {(truth.break_type == 'CLEAN').sum()}")
+    print("\nBank-layer breaks (per record, driven by batch):")
+    for k, v in truth.bank_break_type.value_counts().items():
+        print(f"  {k:<24} {v}")

@@ -17,7 +17,7 @@ import re
 
 import pandas as pd
 
-TOLERANCE = 0.005  # rupees; anything under this is rounding noise
+TOLERANCE = 0.005  # rupees; below this is exact-match noise
 DATA = "data"
 
 
@@ -57,22 +57,47 @@ def match_ledger_to_settlement(orders, settlement):
 # Layer 2 — settlement batches vs bank credits, match on UTR
 # ----------------------------------------------------------------------
 def match_settlement_to_bank(settlement, bank):
+    """
+    Match settlement batches to bank credits, in three tiers:
+
+      1. the raw UTR string matches exactly            -> BANK_OK
+      2. it only matches after normalisation           -> UTR_FORMAT_MISMATCH
+      3. it doesn't match at all                       -> MISSING_IN_BANK
+
+    Tier 2 is the interesting one: the money DID arrive, so this is a data
+    quality problem, not a missing payment. Reporting it as missing would send
+    someone chasing a bank that already paid.
+    """
     batches = (
         settlement.groupby(["settlement_id", "utr"], as_index=False)["net_amount"]
         .sum()
         .rename(columns={"net_amount": "expected_credit"})
     )
     bank = bank.copy()
+    bank["utr_raw"] = bank["utr"].astype(str)
     bank["utr_clean"] = bank["utr"].map(normalise_utr)
     bank["bank_amount"] = bank["credit_amount"] - bank["debit_amount"]
 
-    out = batches.merge(
-        bank[["utr_clean", "bank_amount", "txn_date"]],
-        left_on="utr", right_on="utr_clean", how="left",
-    )
-    out["delta"] = (out["expected_credit"] - out["bank_amount"]).round(2)
-    out["bank_matched"] = out["bank_amount"].notna()
-    return out
+    exact_lookup = dict(zip(bank["utr_raw"], bank["bank_amount"]))
+    clean_lookup = dict(zip(bank["utr_clean"], bank["bank_amount"]))
+
+    statuses, amounts = [], []
+    for utr in batches["utr"]:
+        if utr in exact_lookup:
+            statuses.append("BANK_OK")
+            amounts.append(exact_lookup[utr])
+        elif utr in clean_lookup:
+            statuses.append("UTR_FORMAT_MISMATCH")
+            amounts.append(clean_lookup[utr])
+        else:
+            statuses.append("MISSING_IN_BANK")
+            amounts.append(float("nan"))
+
+    batches["bank_status"] = statuses
+    batches["bank_amount"] = amounts
+    batches["delta"] = (batches["expected_credit"] - batches["bank_amount"]).round(2)
+    batches["bank_matched"] = batches["bank_status"] != "MISSING_IN_BANK"
+    return batches
 
 
 # ----------------------------------------------------------------------
@@ -110,16 +135,17 @@ def classify(row):
 # ----------------------------------------------------------------------
 # Scoring — you injected the breaks, so you know the answers
 # ----------------------------------------------------------------------
-def score(predicted, truth):
-    df = predicted[["order_id", "break_type"]].merge(
-        truth[["order_id", "break_type"]].rename(columns={"break_type": "actual"}),
+def score(predicted, truth, pred_col, truth_col):
+    """Score one layer against its own ground-truth column."""
+    df = predicted[["order_id", pred_col]].merge(
+        truth[["order_id", truth_col]].rename(columns={truth_col: "actual"}),
         on="order_id", how="inner",
-    )
+    ).rename(columns={pred_col: "pred"})
     rows = []
-    for label in sorted(set(df["actual"]) | set(df["break_type"])):
-        tp = ((df.break_type == label) & (df.actual == label)).sum()
-        fp = ((df.break_type == label) & (df.actual != label)).sum()
-        fn = ((df.break_type != label) & (df.actual == label)).sum()
+    for label in sorted(set(df["actual"]) | set(df["pred"])):
+        tp = ((df.pred == label) & (df.actual == label)).sum()
+        fp = ((df.pred == label) & (df.actual != label)).sum()
+        fn = ((df.pred != label) & (df.actual == label)).sum()
         precision = tp / (tp + fp) if tp + fp else 0.0
         recall = tp / (tp + fn) if tp + fn else 0.0
         f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
@@ -128,7 +154,7 @@ def score(predicted, truth):
             "precision": round(precision, 3), "recall": round(recall, 3),
             "f1": round(f1, 3),
         })
-    return pd.DataFrame(rows), (df.break_type == df.actual).mean()
+    return pd.DataFrame(rows), (df.pred == df.actual).mean()
 
 
 def main():
@@ -139,6 +165,14 @@ def main():
 
     bank_recon = match_settlement_to_bank(settlement, bank)
 
+    # Push the batch-level verdict down to every payment inside that batch.
+    pay_to_batch = dict(zip(settlement["payment_id"], settlement["settlement_id"]))
+    batch_to_status = dict(zip(bank_recon["settlement_id"], bank_recon["bank_status"]))
+    ledger["settlement_id"] = ledger["payment_id"].map(pay_to_batch)
+    ledger["bank_break_type"] = (
+        ledger["settlement_id"].map(batch_to_status).fillna("NOT_SETTLED")
+    )
+
     print("=" * 62)
     print("RECONCILIATION SUMMARY")
     print("=" * 62)
@@ -148,30 +182,33 @@ def main():
     print(f"Reconciled clean      {clean}  ({clean / total:.1%})")
     print(f"Breaks flagged        {total - clean}\n")
 
-    print("Breaks by type")
+    print("Ledger-layer breaks")
     for label, count in ledger[ledger.break_type != "CLEAN"].break_type.value_counts().items():
         print(f"  {label:<26} {count}")
 
-    unmatched_batches = (~bank_recon.bank_matched).sum()
+    print("\nBank-layer status by batch")
+    for label, count in bank_recon.bank_status.value_counts().items():
+        print(f"  {label:<26} {count}")
     drift = bank_recon.loc[bank_recon.bank_matched, "delta"].abs().sum()
-    print(f"\nSettlement batches        {len(bank_recon)}")
-    print(f"  not found in bank       {unmatched_batches}")
-    print(f"  total drift on matched  Rs {drift:,.2f}")
+    print(f"  {'total drift on matched':<26} Rs {drift:,.2f}")
 
     try:
         truth = pd.read_csv(f"{DATA}/ground_truth.csv")
     except FileNotFoundError:
         return
 
-    table, accuracy = score(ledger, truth)
-    print("\n" + "=" * 62)
-    print(f"CLASSIFIER SCORE   overall accuracy {accuracy:.1%}")
-    print("=" * 62)
-    print(table.to_string(index=False))
+    for title, pred_col, truth_col in [
+        ("LEDGER LAYER  (orders vs settlement)", "break_type", "break_type"),
+        ("BANK LAYER    (settlement vs bank)", "bank_break_type", "bank_break_type"),
+    ]:
+        table, accuracy = score(ledger, truth, pred_col, truth_col)
+        print("\n" + "=" * 62)
+        print(f"{title}   accuracy {accuracy:.1%}")
+        print("=" * 62)
+        print(table.to_string(index=False))
 
     ledger.to_csv(f"{DATA}/recon_output.csv", index=False)
-    table.to_csv(f"{DATA}/eval_report.csv", index=False)
-    print(f"\nWrote {DATA}/recon_output.csv and {DATA}/eval_report.csv")
+    print(f"\nWrote {DATA}/recon_output.csv")
 
 
 if __name__ == "__main__":
