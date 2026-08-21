@@ -32,12 +32,20 @@ def load():
 
 
 def normalise_utr(value):
-    """Bank statements mangle UTRs: casing, padding, suffixes. Strip it back."""
+    """
+    Reduce a UTR to its digits.
+
+    A UTR is identified by its number, not by the letters around it. Banks wrap
+    it in routing text, split it with spaces, lowercase it, drop the prefix, or
+    mangle the prefix into something else. All of those describe the same
+    transfer, so the only reliable comparison is digits against digits.
+
+    Both sides must be reduced this way. Normalising only the bank side leaves
+    you comparing '240600000014' to 'UTR240600000014', which never matches.
+    """
     if pd.isna(value):
         return ""
-    cleaned = re.sub(r"[^A-Za-z0-9]", "", str(value)).upper()
-    match = re.search(r"UTR\d+", cleaned)
-    return match.group(0) if match else cleaned
+    return re.sub(r"\D", "", str(value))
 
 
 DATE_WINDOW_DAYS = 1  # how far apart order date and capture date may be
@@ -147,9 +155,9 @@ def match_settlement_to_bank(settlement, bank):
         if utr in exact_lookup:
             statuses.append("BANK_OK")
             amounts.append(exact_lookup[utr])
-        elif utr in clean_lookup:
+        elif normalise_utr(utr) in clean_lookup:
             statuses.append("UTR_FORMAT_MISMATCH")
-            amounts.append(clean_lookup[utr])
+            amounts.append(clean_lookup[normalise_utr(utr)])
         else:
             statuses.append("MISSING_IN_BANK")
             amounts.append(float("nan"))
