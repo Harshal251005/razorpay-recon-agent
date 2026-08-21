@@ -1,0 +1,178 @@
+"""
+Reconciliation engine.
+
+Three-way match across the merchant ledger, the Razorpay settlement report and
+the bank statement, followed by rule-based classification of every break.
+
+Design principle: the matching and classification layers are fully
+DETERMINISTIC. No LLM touches the money logic. The LLM layer (llm_explain.py,
+built later) only turns a classified break into human-readable prose for the
+ops dashboard. That split is what makes this safe to put near real finance
+data, and it is worth saying out loud in the pitch.
+
+Run:  python3 recon.py
+"""
+
+import re
+
+import pandas as pd
+
+TOLERANCE = 0.05  # rupees; anything under this is rounding noise
+DATA = "data"
+
+
+# ----------------------------------------------------------------------
+# Load
+# ----------------------------------------------------------------------
+def load():
+    orders = pd.read_csv(f"{DATA}/orders.csv")
+    settlement = pd.read_csv(f"{DATA}/settlement.csv")
+    bank = pd.read_csv(f"{DATA}/bank_statement.csv")
+    return orders, settlement, bank
+
+
+def normalise_utr(value):
+    """Bank statements mangle UTRs: casing, padding, suffixes. Strip it back."""
+    if pd.isna(value):
+        return ""
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", str(value)).upper()
+    match = re.search(r"UTR\d+", cleaned)
+    return match.group(0) if match else cleaned
+
+
+# ----------------------------------------------------------------------
+# Layer 1 — ledger vs settlement, exact match on order_id
+# ----------------------------------------------------------------------
+def match_ledger_to_settlement(orders, settlement):
+    dupes = orders[orders.duplicated("order_id", keep=False)]["order_id"].unique()
+
+    merged = orders.drop_duplicates("order_id").merge(
+        settlement, on="order_id", how="outer", indicator=True
+    )
+    merged["is_duplicate_in_ledger"] = merged["order_id"].isin(dupes)
+    return merged
+
+
+# ----------------------------------------------------------------------
+# Layer 2 — settlement batches vs bank credits, match on UTR
+# ----------------------------------------------------------------------
+def match_settlement_to_bank(settlement, bank):
+    batches = (
+        settlement.groupby(["settlement_id", "utr"], as_index=False)["net_amount"]
+        .sum()
+        .rename(columns={"net_amount": "expected_credit"})
+    )
+    bank = bank.copy()
+    bank["utr_clean"] = bank["utr"].map(normalise_utr)
+    bank["bank_amount"] = bank["credit_amount"] - bank["debit_amount"]
+
+    out = batches.merge(
+        bank[["utr_clean", "bank_amount", "txn_date"]],
+        left_on="utr", right_on="utr_clean", how="left",
+    )
+    out["delta"] = (out["expected_credit"] - out["bank_amount"]).round(2)
+    out["bank_matched"] = out["bank_amount"].notna()
+    return out
+
+
+# ----------------------------------------------------------------------
+# Layer 3 — classify every break
+# ----------------------------------------------------------------------
+def classify(row):
+    side = row["_merge"]
+
+    if side == "left_only":
+        # In the merchant ledger, absent from the settlement report.
+        if str(row.get("status")) in ("refunded", "partially_refunded"):
+            return "REFUND_NOT_SETTLED"
+        return "TIMING_GAP"
+
+    if side == "right_only":
+        # Razorpay settled it; the merchant never booked it.
+        return "UNRECORDED_PAYMENT"
+
+    if row.get("is_duplicate_in_ledger"):
+        return "DUPLICATE_LEDGER_ENTRY"
+
+    if str(row.get("type")) == "dispute" or row.get("amount", 0) < 0:
+        return "CHARGEBACK_DEDUCTION"
+
+    gap = round(float(row["gross_amount"]) - float(row["amount"]), 2)
+    if abs(gap) <= TOLERANCE:
+        return "CLEAN"
+    if abs(gap) <= 1.0:
+        return "ROUNDING_DIFF"
+    if gap > 0:
+        return "PARTIAL_REFUND"
+    return "AMOUNT_MISMATCH"
+
+
+# ----------------------------------------------------------------------
+# Scoring — you injected the breaks, so you know the answers
+# ----------------------------------------------------------------------
+def score(predicted, truth):
+    df = predicted[["order_id", "break_type"]].merge(
+        truth[["order_id", "break_type"]].rename(columns={"break_type": "actual"}),
+        on="order_id", how="inner",
+    )
+    rows = []
+    for label in sorted(set(df["actual"]) | set(df["break_type"])):
+        tp = ((df.break_type == label) & (df.actual == label)).sum()
+        fp = ((df.break_type == label) & (df.actual != label)).sum()
+        fn = ((df.break_type != label) & (df.actual == label)).sum()
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+        rows.append({
+            "break_type": label, "support": int(tp + fn),
+            "precision": round(precision, 3), "recall": round(recall, 3),
+            "f1": round(f1, 3),
+        })
+    return pd.DataFrame(rows), (df.break_type == df.actual).mean()
+
+
+def main():
+    orders, settlement, bank = load()
+
+    ledger = match_ledger_to_settlement(orders, settlement)
+    ledger["break_type"] = ledger.apply(classify, axis=1)
+
+    bank_recon = match_settlement_to_bank(settlement, bank)
+
+    print("=" * 62)
+    print("RECONCILIATION SUMMARY")
+    print("=" * 62)
+    total = len(ledger)
+    clean = (ledger.break_type == "CLEAN").sum()
+    print(f"Records examined      {total}")
+    print(f"Reconciled clean      {clean}  ({clean / total:.1%})")
+    print(f"Breaks flagged        {total - clean}\n")
+
+    print("Breaks by type")
+    for label, count in ledger[ledger.break_type != "CLEAN"].break_type.value_counts().items():
+        print(f"  {label:<26} {count}")
+
+    unmatched_batches = (~bank_recon.bank_matched).sum()
+    drift = bank_recon.loc[bank_recon.bank_matched, "delta"].abs().sum()
+    print(f"\nSettlement batches        {len(bank_recon)}")
+    print(f"  not found in bank       {unmatched_batches}")
+    print(f"  total drift on matched  Rs {drift:,.2f}")
+
+    try:
+        truth = pd.read_csv(f"{DATA}/ground_truth.csv")
+    except FileNotFoundError:
+        return
+
+    table, accuracy = score(ledger, truth)
+    print("\n" + "=" * 62)
+    print(f"CLASSIFIER SCORE   overall accuracy {accuracy:.1%}")
+    print("=" * 62)
+    print(table.to_string(index=False))
+
+    ledger.to_csv(f"{DATA}/recon_output.csv", index=False)
+    table.to_csv(f"{DATA}/eval_report.csv", index=False)
+    print(f"\nWrote {DATA}/recon_output.csv and {DATA}/eval_report.csv")
+
+
+if __name__ == "__main__":
+    main()
