@@ -54,6 +54,21 @@ BREAK_PLAN = {
 N_BATCHES_MISSING_IN_BANK = 3   # credit never arrived
 N_BATCHES_UTR_MANGLED = 5       # bank wrote the UTR in a different format
 
+# Settlement rows that arrive with NO order_id at all. The order exists in the
+# merchant ledger, but the only way to reunite them is amount + date matching.
+N_ORPHANED_SETTLEMENTS = 80
+
+# How real bank statements mangle a UTR. Some of these are recoverable by
+# normalisation; some are genuinely lossy. Keeping the lossy ones in is the
+# point - they are what stops the eval from being a rubber stamp.
+UTR_CORRUPTIONS = [
+    lambda u: f" {u.lower()}-cr ",        # case + padding + suffix
+    lambda u: f"NEFT/{u}/RAZORPAY",       # wrapped in bank routing text
+    lambda u: f"{u[:3]} {u[3:7]} {u[7:]}",# spaces inserted every few chars
+    lambda u: u[-12:],                    # LOSSY: prefix truncated away
+    lambda u: u.replace("UTR", "UTRN"),   # LOSSY: token no longer parses
+]
+
 random.seed(SEED)
 np.random.seed(SEED)
 
@@ -193,6 +208,16 @@ def build():
     sdf["settlement_id"] = sdf["settle_date"].map(batch_ids)
     sdf["utr"] = sdf["settle_date"].map(utrs)
 
+    # --- orphan some settlement rows -------------------------------------
+    # Strip order_id from a sample of otherwise-clean rows. The order still
+    # exists in the ledger; the matcher has to reunite them on amount + date.
+    clean_pids = [
+        f"pay_{i:06d}" for i in range(N_ORDERS) if labels[i] == "CLEAN"
+    ]
+    orphan_pids = set(random.sample(clean_pids,
+                                    min(N_ORPHANED_SETTLEMENTS, len(clean_pids))))
+    sdf.loc[sdf["payment_id"].isin(orphan_pids), "order_id"] = ""
+
     # --- bank statement: one credit line per settlement batch ------------
     # Bank-layer breaks are chosen per BATCH, because that is how they occur in
     # reality: a credit either lands or it doesn't, for the whole batch.
@@ -212,13 +237,17 @@ def build():
 
     bank_rows = []
     balance = 500000.0
+    corruption_for = {
+        sid: UTR_CORRUPTIONS[n % len(UTR_CORRUPTIONS)]
+        for n, sid in enumerate(sorted(mangled_batches))
+    }
     for day in sorted(sdf["settle_date"].unique()):
         batch = sdf[sdf["settle_date"] == day]
         sid, utr = batch_ids[day], utrs[day]
         credit = money(batch["net_amount"].sum())
         if sid in missing_batches:
             continue  # bank credit never arrived
-        shown_utr = f" {utr.lower()}-cr " if sid in mangled_batches else utr
+        shown_utr = corruption_for[sid](utr) if sid in mangled_batches else utr
         balance = money(balance + credit)
         bank_rows.append({
             "txn_date": str(day),
@@ -235,6 +264,7 @@ def build():
     gt = pd.DataFrame(ground_truth)
     gt["settlement_id"] = gt["payment_id"].map(pay_to_batch)
     gt["bank_break_type"] = gt["settlement_id"].map(bank_status).fillna("NOT_SETTLED")
+    gt["requires_fuzzy"] = gt["payment_id"].isin(orphan_pids)
 
     sdf = sdf.drop(columns=["_label", "settle_date"])
     return pd.DataFrame(orders), sdf, pd.DataFrame(bank_rows), gt
@@ -260,3 +290,4 @@ if __name__ == "__main__":
     print("\nBank-layer breaks (per record, driven by batch):")
     for k, v in truth.bank_break_type.value_counts().items():
         print(f"  {k:<24} {v}")
+    print(f"\nOrphaned settlement rows (no order_id): {truth.requires_fuzzy.sum()}")

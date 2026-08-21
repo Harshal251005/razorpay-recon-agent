@@ -40,6 +40,67 @@ def normalise_utr(value):
     return match.group(0) if match else cleaned
 
 
+DATE_WINDOW_DAYS = 1  # how far apart order date and capture date may be
+
+
+def fuzzy_reunite(orders, settlement):
+    """
+    Reunite settlement rows that arrived with no order_id.
+
+    Strategy: for each orphan, find ledger orders that are (a) not already
+    claimed by an exact match, (b) within TOLERANCE on amount, and (c) within
+    DATE_WINDOW_DAYS on date.
+
+      exactly one candidate  -> reunite, mark match_method = "fuzzy"
+      several candidates     -> REFUSE, mark "ambiguous"
+      no candidates          -> leave unmatched
+
+    Refusing on ambiguity is deliberate. A wrong pairing in reconciliation is
+    worse than no pairing: it silently hides a real break and produces books
+    that look balanced but aren't. The system should escalate, not guess.
+    """
+    settlement = settlement.copy()
+    settlement["order_id"] = settlement["order_id"].fillna("").astype(str)
+    settlement["match_method"] = "exact"
+
+    orphan_mask = settlement["order_id"].str.strip() == ""
+    if not orphan_mask.any():
+        return settlement, {"fuzzy": 0, "ambiguous": 0, "unmatched": 0}
+
+    claimed = set(settlement.loc[~orphan_mask, "order_id"])
+    pool = orders[~orders["order_id"].isin(claimed)].copy()
+    pool["order_date"] = pd.to_datetime(pool["order_date"])
+
+    stats = {"fuzzy": 0, "ambiguous": 0, "unmatched": 0}
+    used = set()
+
+    for idx in settlement.index[orphan_mask]:
+        amount = float(settlement.at[idx, "amount"])
+        captured = pd.to_datetime(settlement.at[idx, "captured_at"])
+
+        candidates = pool[
+            (~pool["order_id"].isin(used))
+            & ((pool["gross_amount"] - amount).abs() <= TOLERANCE)
+            & ((pool["order_date"] - captured).abs()
+               <= pd.Timedelta(days=DATE_WINDOW_DAYS))
+        ]
+
+        if len(candidates) == 1:
+            oid = candidates.iloc[0]["order_id"]
+            settlement.at[idx, "order_id"] = oid
+            settlement.at[idx, "match_method"] = "fuzzy"
+            used.add(oid)
+            stats["fuzzy"] += 1
+        elif len(candidates) > 1:
+            settlement.at[idx, "match_method"] = "ambiguous"
+            stats["ambiguous"] += 1
+        else:
+            settlement.at[idx, "match_method"] = "unmatched"
+            stats["unmatched"] += 1
+
+    return settlement, stats
+
+
 # ----------------------------------------------------------------------
 # Layer 1 — ledger vs settlement, exact match on order_id
 # ----------------------------------------------------------------------
@@ -160,6 +221,8 @@ def score(predicted, truth, pred_col, truth_col):
 def main():
     orders, settlement, bank = load()
 
+    settlement, fuzzy_stats = fuzzy_reunite(orders, settlement)
+
     ledger = match_ledger_to_settlement(orders, settlement)
     ledger["break_type"] = ledger.apply(classify, axis=1)
 
@@ -191,6 +254,13 @@ def main():
         print(f"  {label:<26} {count}")
     drift = bank_recon.loc[bank_recon.bank_matched, "delta"].abs().sum()
     print(f"  {'total drift on matched':<26} Rs {drift:,.2f}")
+
+    orphans = sum(fuzzy_stats.values())
+    if orphans:
+        print(f"\nFuzzy matching ({orphans} settlement rows had no order_id)")
+        print(f"  {'reunited':<26} {fuzzy_stats['fuzzy']}")
+        print(f"  {'refused - ambiguous':<26} {fuzzy_stats['ambiguous']}")
+        print(f"  {'no candidate found':<26} {fuzzy_stats['unmatched']}")
 
     try:
         truth = pd.read_csv(f"{DATA}/ground_truth.csv")
