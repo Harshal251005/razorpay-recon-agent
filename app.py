@@ -9,6 +9,7 @@ scored without a browser, and the UI can't quietly change how money is matched.
 """
 
 import io
+import os
 
 import pandas as pd
 import streamlit as st
@@ -20,6 +21,7 @@ from recon import (
     match_settlement_to_bank,
     score,
 )
+from llm_explain import active_provider, explain_row, get_explanations
 
 st.set_page_config(page_title="Reconciliation Agent", layout="wide")
 
@@ -44,29 +46,10 @@ def run_pipeline(orders, settlement, bank):
     return ledger, bank_recon, fuzzy_stats
 
 
-EXPLANATIONS = {
-    "TIMING_GAP": "Captured inside the period but settles after it. The money "
-                  "is not missing - it lands in the next settlement cycle.",
-    "REFUND_NOT_SETTLED": "A refund was raised. The deduction appears in a "
-                          "later settlement batch, not this one.",
-    "PARTIAL_REFUND": "Part of this order was refunded, so the settled amount "
-                      "is legitimately lower than the order value.",
-    "CHARGEBACK_DEDUCTION": "A dispute was raised and the amount was clawed "
-                            "back out of the settlement.",
-    "UNRECORDED_PAYMENT": "Razorpay settled this payment but it does not exist "
-                          "in the merchant ledger. Likely a booking gap.",
-    "DUPLICATE_LEDGER_ENTRY": "The same order was booked twice in the ledger. "
-                              "One entry should be reversed.",
-    "ROUNDING_DIFF": "Sub-rupee difference between order and settlement. "
-                     "Below materiality, but worth tracking in aggregate.",
-    "MISSING_IN_BANK": "The settlement batch has no matching bank credit. "
-                       "The money has not arrived - escalate.",
-    "UTR_FORMAT_MISMATCH": "The bank wrote the UTR in a different format. The "
-                           "money DID arrive - this is a data quality issue.",
-    "NOT_SETTLED": "No settlement row exists for this payment yet.",
-    "BANK_OK": "Settlement batch matched a bank credit exactly.",
-    "CLEAN": "Order, settlement and bank all agree.",
-}
+@st.cache_data(show_spinner="Generating explanations...")
+def load_explanations():
+    """Cached across reruns so the API is called at most once per session."""
+    return get_explanations()
 
 
 # ----------------------------------------------------------------------
@@ -82,6 +65,13 @@ with st.sidebar:
     st.header("Input")
     mode = st.radio("Data source", ["Upload files", "Use sample data"])
 
+    st.divider()
+    provider = active_provider()
+    if provider:
+        st.caption(f"Explanations: AI-generated via {provider[3]}")
+    else:
+        st.caption("Explanations: built-in fallback. Set GROQ_API_KEY "
+                   "(free, no card) for AI-generated text.")
     orders = settlement = bank = truth = None
 
     if mode == "Upload files":
@@ -136,10 +126,14 @@ with tab1:
     kinds = sorted(ledger[ledger.break_type != "CLEAN"].break_type.unique())
     chosen = st.multiselect("Filter", kinds, default=kinds)
     view = ledger[ledger.break_type.isin(chosen)].copy()
-    view["explanation"] = view["break_type"].map(EXPLANATIONS)
+    explanations = load_explanations()
+    view["severity"] = view["break_type"].map(
+        lambda b: explanations.get(b, {}).get("severity", "medium"))
+    view["explanation"] = view.apply(
+        lambda r: explain_row(r, explanations), axis=1)
 
     cols = [c for c in ["order_id", "payment_id", "break_type", "gross_amount",
-                        "amount", "explanation"] if c in view.columns]
+                        "amount", "severity", "explanation"] if c in view.columns]
     st.dataframe(view[cols], width="stretch", height=420)
 
     buf = io.StringIO()
